@@ -62,11 +62,51 @@ jobs:
           ref: macos
           path: UniXNU
 
-      - name: Init DarwinBoot submodule (DarwinBootPkg)
+      - name: Init DarwinBoot r16-uke + 16K 32MiB alignment (DarwinBootPkg)
         working-directory: UniXNU
         run: |
           set -euo pipefail
-          git submodule update --init --depth 1 drivers/DarwinBoot
+          rm -rf drivers/DarwinBoot package/DarwinBootPkg
+          git clone --depth 1 -b r16-uke https://github.com/TongHuaQWQ/DarwinBoot.git drivers/DarwinBoot
+          python3 - <<'PYPATCH'
+          from pathlib import Path
+          c_path = Path('drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c')
+          c = c_path.read_text()
+          assert '#define BLOCK_SIZE         SIZE_2MB' in c, 'BLOCK_SIZE anchor missing'
+          c = c.replace('#define BLOCK_SIZE         SIZE_2MB', '#define BLOCK_SIZE         SIZE_32MB', 1)
+          old_place = '''  Layout->Tree = Layout->Args + EFI_PAGE_SIZE;
+  Layout->Ramdisk = ALIGN_VALUE (Layout->Tree + TreeSize, EFI_PAGE_SIZE);
+  Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;'''
+          new_place = '''  Layout->Tree = Layout->Args + SIZE_16KB;
+  Layout->Ramdisk = ALIGN_VALUE (Layout->Tree + TreeSize, SIZE_16KB);
+  Layout->TrustCache = ALIGN_VALUE (Layout->Ramdisk + RamdiskBytes, SIZE_16KB);'''
+          assert old_place in c, 'PlaceImage anchor missing'
+          c = c.replace(old_place, new_place, 1)
+          c_path.write_text(c)
+
+          s_path = Path('drivers/DarwinBoot/DarwinBootPkg/Driver/Entry.S')
+          s = s_path.read_text()
+          if '.Ldarwin_enter_start:' not in s:
+              s = s.replace('ASM_FUNC(DarwinEnter)\n', 'ASM_FUNC(DarwinEnter)\n.Ldarwin_enter_start:\n', 1)
+              old_mmu = '  mrs x4, sctlr_el1\n'
+              poc_clean = (
+                  '  adr x8, .Ldarwin_enter_start\n'
+                  '  adr x9, .Ldarwin_enter_end\n'
+                  '  bic x8, x8, x7\n'
+                  '6:\n'
+                  '  dc cvac, x8\n'
+                  '  add x8, x8, x6\n'
+                  '  cmp x8, x9\n'
+                  '  b.lo 6b\n'
+                  '  dsb sy\n'
+                  + old_mmu
+              )
+              assert old_mmu in s, 'Entry.S sctlr_el1 anchor missing'
+              s = s.replace(old_mmu, poc_clean, 1)
+              s = s.replace('  br x1\n', '  br x1\n.Ldarwin_enter_end:\n', 1)
+              s_path.write_text(s)
+          print('Patched DarwinBoot r16-uke with 32 MiB BLOCK_SIZE, 16K layout alignment, and Entry.S PoC clean')
+          PYPATCH
           cp -R drivers/DarwinBoot/DarwinBootPkg package/DarwinBootPkg
           ls -la package/DarwinBootPkg/Driver/DarwinBoot.inf
 
